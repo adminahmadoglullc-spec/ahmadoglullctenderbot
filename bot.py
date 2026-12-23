@@ -18,6 +18,7 @@ CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 # tender.yml faylı bu faylları yadda saxlayır — adlarını dəyişməyin!
 SEEN_FILE = "sent.json"
 LAST_UPDATE_FILE = "last_update_id.txt"
+SUBSCRIBERS_FILE = "subscribers.json"
 
 # Bakı vaxtı (UTC+4). Sistemdə tzdata olmasa belə problemsiz işləyir.
 BAKU_TZ = timezone(timedelta(hours=4))
@@ -438,7 +439,7 @@ def strip_noise_tags(soup: BeautifulSoup):
         tag.decompose()
 
 
-# ==================== YADDAŞ (sent.json və last_update_id.txt) ====================
+# ==================== YADDAŞ (sent.json, last_update_id.txt, subscribers.json) ====================
 def load_seen() -> set:
     p = Path(SEEN_FILE)
     if not p.exists():
@@ -472,6 +473,28 @@ def load_last_update_id() -> int:
 
 def save_last_update_id(update_id: int):
     Path(LAST_UPDATE_FILE).write_text(str(update_id), encoding="utf-8")
+
+
+def load_subscribers() -> set:
+    subs = set()
+    if CHAT_ID:
+        subs.add(str(CHAT_ID).strip())
+    p = Path(SUBSCRIBERS_FILE)
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                subs.update(str(x).strip() for x in data if str(x).strip())
+        except Exception as exc:
+            print(f"[subscribers.json] oxuma xətası: {exc}")
+    return subs
+
+
+def save_subscribers(subs: set):
+    Path(SUBSCRIBERS_FILE).write_text(
+        json.dumps(sorted(subs), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 # ==================== PARSERLƏR ====================
@@ -1095,21 +1118,21 @@ def format_message(t: dict) -> str:
     return msg
 
 
-def send_telegram(text: str) -> bool:
-    if not BOT_TOKEN or not CHAT_ID:
-        print("[TELEGRAM] BOT_TOKEN və ya CHAT_ID təyin edilməyib — önizləmə:")
+def send_telegram_to(chat_id: str, text: str) -> bool:
+    if not BOT_TOKEN or not chat_id:
+        print("[TELEGRAM] BOT_TOKEN və ya chat_id yoxdur — önizləmə:")
         print(text)
         print("-" * 40)
         return False
 
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
-        "chat_id": CHAT_ID,
+        "chat_id": str(chat_id),
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    for attempt in range(2):
+    for _ in range(2):
         try:
             r = requests.post(api_url, json=payload, timeout=20)
             if r.status_code == 200 and r.json().get("ok"):
@@ -1119,6 +1142,9 @@ def send_telegram(text: str) -> bool:
                 print(f"[TELEGRAM] 429 limit, {wait} san gözlənilir...")
                 time.sleep(wait + 1)
                 continue
+            if r.status_code in (400, 403):
+                print(f"[TELEGRAM] {chat_id} üçün göndərilmədi ({r.status_code})")
+                return False
             print(f"[TELEGRAM] xəta {r.status_code}: {r.text[:250]}")
             return False
         except Exception as exc:
@@ -1127,47 +1153,85 @@ def send_telegram(text: str) -> bool:
     return False
 
 
-# ==================== /start YOXLAMA VƏ İŞƏSALMA ====================
-def check_start_command(timeout: int = 0) -> list:
-    """Telegram-da yeni /start mesajı yazan chat_id-ləri qaytarır."""
+def broadcast_telegram(text: str, chat_ids: set) -> int:
+    sent_ok = 0
+    for cid in sorted(chat_ids):
+        if send_telegram_to(cid, text):
+            sent_ok += 1
+            time.sleep(0.15)
+    return sent_ok
+
+
+# ==================== ABUNƏÇİLƏR, /start VƏ İŞƏSALMA ====================
+def sync_subscribers_and_starts(timeout: int = 0) -> list:
+    """Yeni istifadəçiləri subscribers.json-a yazır; /start yazan chat_id-ləri qaytarır."""
+    subscribers = load_subscribers()
+    start_chats = []
+
     if not BOT_TOKEN:
-        return []
+        return start_chats
+
     offset = load_last_update_id()
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
     params = {"offset": offset + 1, "timeout": timeout}
-    start_chats = []
     try:
         r = requests.get(url, params=params, timeout=timeout + 15)
         if r.status_code != 200:
-            return []
+            return start_chats
         data = r.json()
         if not data.get("ok"):
-            return []
+            return start_chats
+
         max_id = offset
+        new_users = set()
+
         for upd in data.get("result", []):
             uid = upd.get("update_id", 0)
             if uid > max_id:
                 max_id = uid
-            msg = upd.get("message") or {}
-            text = (msg.get("text") or "").strip().lower()
-            chat_id = str((msg.get("chat") or {}).get("id", ""))
-            if text.startswith("/start") and chat_id:
-                if not CHAT_ID or chat_id == CHAT_ID:
-                    start_chats.append(chat_id)
+
+            msg = upd.get("message") or upd.get("my_chat_member", {}).get("chat") or {}
+            chat = msg.get("chat") if "chat" in msg else msg
+            chat_id = str((chat or {}).get("id", "")).strip()
+            if not chat_id:
+                continue
+
+            if chat_id not in subscribers:
+                new_users.add(chat_id)
+                subscribers.add(chat_id)
+
+            text = ((upd.get("message") or {}).get("text") or "").strip().lower()
+            if text.startswith("/start"):
+                start_chats.append(chat_id)
+
         if max_id > offset:
             save_last_update_id(max_id)
+        save_subscribers(subscribers)
+
+        for cid in sorted(set(start_chats)):
+            send_telegram_to(
+                cid,
+                "👋 <b>/start qəbul edildi!</b> Abunəliyiniz aktivdir, aktiv tenderlər axtarılır...",
+            )
+
+        for cid in sorted(new_users - set(start_chats)):
+            send_telegram_to(
+                cid,
+                "✅ Qeydiyyata alındınız! Yeni aktiv tender bildirişləri sizə də göndəriləcək.",
+            )
     except Exception as exc:
         print(f"[getUpdates] xəta: {exc}")
+
     return list(dict.fromkeys(start_chats))
 
 
-def run_scan(triggered_by_start: bool = False):
+def run_scan(triggered_by_start: bool = False, start_targets: list = None):
     global NOW_BAKU
     NOW_BAKU = get_now_baku()
     print(f"=== Tender Bot başladı | Bakı vaxtı: {NOW_BAKU.strftime('%d.%m.%Y %H:%M')} | start={triggered_by_start} ===")
 
-    if triggered_by_start:
-        send_telegram("🔍 <b>/start qəbul edildi!</b> Bütün mənbələr üzrə aktiv tenderlər axtarılır...")
+    subscribers = load_subscribers()
+    print(f"Abunəçi sayı ({SUBSCRIBERS_FILE}): {len(subscribers)}")
 
     seen = load_seen()
     print(f"Yaddaşda olan elan sayı ({SEEN_FILE}): {len(seen)}")
@@ -1193,7 +1257,8 @@ def run_scan(triggered_by_start: bool = False):
     sent_count = 0
     for tender in to_send:
         msg = format_message(tender)
-        if send_telegram(msg):
+        ok_count = broadcast_telegram(msg, subscribers)
+        if ok_count > 0:
             seen.add(tender["key"])
             sent_count += 1
             time.sleep(0.6)
@@ -1201,9 +1266,11 @@ def run_scan(triggered_by_start: bool = False):
     save_seen(seen)
 
     if triggered_by_start and sent_count == 0:
-        send_telegram(
+        targets = set(start_targets) if start_targets else subscribers
+        broadcast_telegram(
             f"✅ Axtarış bitdi ({NOW_BAKU.strftime('%d.%m.%Y %H:%M')}).\n"
-            f"Hazırda yeni aktiv tender tapılmadı."
+            f"Hazırda yeni aktiv tender tapılmadı.",
+            targets,
         )
 
     print(f"=== Bitdi | Yeni göndərildi: {sent_count} / uyğun: {len(valid)} ===")
@@ -1216,13 +1283,12 @@ def run_daemon():
 
     while True:
         now_ts = time.time()
-        if now_ts - last_auto_run >= AUTO_INTERVAL_SECONDS:
-            run_scan(triggered_by_start=False)
+        start_chats = sync_subscribers_and_starts(timeout=15)
+        if start_chats:
+            run_scan(triggered_by_start=True, start_targets=start_chats)
             last_auto_run = time.time()
-
-        chats = check_start_command(timeout=15)
-        if chats:
-            run_scan(triggered_by_start=True)
+        elif now_ts - last_auto_run >= AUTO_INTERVAL_SECONDS:
+            run_scan(triggered_by_start=False)
             last_auto_run = time.time()
 
         time.sleep(1)
@@ -1233,8 +1299,8 @@ def main():
         run_daemon()
     else:
         # GitHub Actions (cron: '0 * * * *') üçün bir dəfəlik yoxlama
-        chats = check_start_command(timeout=0)
-        run_scan(triggered_by_start=bool(chats))
+        start_chats = sync_subscribers_and_starts(timeout=0)
+        run_scan(triggered_by_start=bool(start_chats), start_targets=start_chats)
 
 
 if __name__ == "__main__":
