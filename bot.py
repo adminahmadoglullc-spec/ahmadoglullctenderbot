@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,10 +17,14 @@ CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 
 # tender.yml faylı bu faylı yadda saxlayır — adını dəyişməyin!
 SEEN_FILE = "sent.json"
+LAST_UPDATE_FILE = "last_update_id.txt"
 
 # Bakı vaxtı (UTC+4). Sistemdə tzdata olmasa belə problemsiz işləyir.
 BAKU_TZ = timezone(timedelta(hours=4))
 NOW_BAKU = datetime.now(BAKU_TZ)
+
+# Avtomatik yoxlama aralığı (3600 saniyə = 1 saat)
+AUTO_INTERVAL_SECONDS = 3600
 
 # True olarsa, yalnız son tarixi (deadline) tapılan və vaxtı keçməyən tenderlər göndərilir.
 # False etsəniz, son tarixi səhifədə yazılmayan, lakin son 3 gündə dərc edilmiş elanlar da gələr.
@@ -181,6 +186,10 @@ MONTH_REGEX = (
     r"сентябр\w*|октябр\w*|ноябр\w*|декабр\w*|"
     r"yan|fev|iyn|iyl|avq|sent|sen|okt|noy|dek)"
 )
+
+
+def get_now_baku() -> datetime:
+    return datetime.now(BAKU_TZ)
 
 
 def az_lower(text: str) -> str:
@@ -429,7 +438,7 @@ def strip_noise_tags(soup: BeautifulSoup):
         tag.decompose()
 
 
-# ==================== YADDAŞ (sent.json) ====================
+# ==================== YADDAŞ (sent.json və last_update_id.txt) ====================
 def load_seen() -> set:
     p = Path(SEEN_FILE)
     if not p.exists():
@@ -449,6 +458,20 @@ def load_seen() -> set:
 def save_seen(seen: set):
     items = sorted(seen)[-3000:]
     Path(SEEN_FILE).write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_last_update_id() -> int:
+    p = Path(LAST_UPDATE_FILE)
+    if p.exists():
+        try:
+            return int(p.read_text(encoding="utf-8").strip())
+        except Exception:
+            return 0
+    return 0
+
+
+def save_last_update_id(update_id: int):
+    Path(LAST_UPDATE_FILE).write_text(str(update_id), encoding="utf-8")
 
 
 # ==================== PARSERLƏR ====================
@@ -1104,8 +1127,48 @@ def send_telegram(text: str) -> bool:
     return False
 
 
-def main():
-    print(f"=== Tender Bot başladı | Bakı vaxtı: {NOW_BAKU.strftime('%d.%m.%Y %H:%M')} ===")
+# ==================== /start YOXLAMA VƏ İŞƏSALMA ====================
+def check_start_command(timeout: int = 0) -> list:
+    """Telegram-da yeni /start mesajı yazan chat_id-ləri qaytarır."""
+    if not BOT_TOKEN:
+        return []
+    offset = load_last_update_id()
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+    params = {"offset": offset + 1, "timeout": timeout}
+    start_chats = []
+    try:
+        r = requests.get(url, params=params, timeout=timeout + 15)
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        if not data.get("ok"):
+            return []
+        max_id = offset
+        for upd in data.get("result", []):
+            uid = upd.get("update_id", 0)
+            if uid > max_id:
+                max_id = uid
+            msg = upd.get("message") or {}
+            text = (msg.get("text") or "").strip().lower()
+            chat_id = str((msg.get("chat") or {}).get("id", ""))
+            if text.startswith("/start") and chat_id:
+                if not CHAT_ID or chat_id == CHAT_ID:
+                    start_chats.append(chat_id)
+        if max_id > offset:
+            save_last_update_id(max_id)
+    except Exception as exc:
+        print(f"[getUpdates] xəta: {exc}")
+    return list(dict.fromkeys(start_chats))
+
+
+def run_scan(triggered_by_start: bool = False):
+    global NOW_BAKU
+    NOW_BAKU = get_now_baku()
+    print(f"=== Tender Bot başladı | Bakı vaxtı: {NOW_BAKU.strftime('%d.%m.%Y %H:%M')} | start={triggered_by_start} ===")
+
+    if triggered_by_start:
+        send_telegram("🔍 <b>/start qəbul edildi!</b> Bütün mənbələr üzrə aktiv tenderlər axtarılır...")
+
     seen = load_seen()
     print(f"Yaddaşda olan elan sayı ({SEEN_FILE}): {len(seen)}")
 
@@ -1136,7 +1199,42 @@ def main():
             time.sleep(0.6)
 
     save_seen(seen)
+
+    if triggered_by_start and sent_count == 0:
+        send_telegram(
+            f"✅ Axtarış bitdi ({NOW_BAKU.strftime('%d.%m.%Y %H:%M')}).\n"
+            f"Hazırda yeni aktiv tender tapılmadı."
+        )
+
     print(f"=== Bitdi | Yeni göndərildi: {sent_count} / uyğun: {len(valid)} ===")
+
+
+def run_daemon():
+    """24/7 rejim: hər /start yazanda dərhal, həm də hər 1 saatdan bir avtomatik axtarır."""
+    print("🤖 Bot 24/7 rejimdə başladı (/start + hər saatdan bir avtomatik axtarış)")
+    last_auto_run = 0.0
+
+    while True:
+        now_ts = time.time()
+        if now_ts - last_auto_run >= AUTO_INTERVAL_SECONDS:
+            run_scan(triggered_by_start=False)
+            last_auto_run = time.time()
+
+        chats = check_start_command(timeout=15)
+        if chats:
+            run_scan(triggered_by_start=True)
+            last_auto_run = time.time()
+
+        time.sleep(1)
+
+
+def main():
+    if "--daemon" in sys.argv:
+        run_daemon()
+    else:
+        # GitHub Actions (cron: '0 * * * *') üçün bir dəfəlik yoxlama
+        chats = check_start_command(timeout=0)
+        run_scan(triggered_by_start=bool(chats))
 
 
 if __name__ == "__main__":
