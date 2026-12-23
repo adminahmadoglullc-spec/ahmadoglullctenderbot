@@ -1,243 +1,301 @@
+from __future__ import annotations
+
+import hashlib
 import html
 import json
 import os
 import re
 import time
-from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-CHAT_ID = os.environ.get("CHAT_ID", "").strip()
+# Telegram dəyişənləri (öz kodunda başqa ad işlədirsənsə, dəyiş)
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+CHAT_ID = os.environ["CHAT_ID"]
 
-# Sahənizə uyğun söz kökləri (kiçik hərflə)
+SEEN_FILE = "seen.json"
+TIMEOUT = 20
+MAX_SEND_PER_SITE = 5  # İlk işəsalmada köhnə elanlarla Telegram-ı doldurmamaq üçün
+
+# İlk testdə False saxla ki, hansı saytdan neçə elan oxunduğunu və gəldiyini görəsən.
+# Təsdiqlədikdən sonra True edib yalnız aşağıdakı açar sözlərə uyğun tenderləri al.
+FILTER_BY_KEYWORDS = False
+
 KEYWORDS = [
-    # Təmir-tikinti və montaj
-    "təmir", "tikinti", "inşaat", "bərpa", "fasad", "dam örtü",
-    "beton", "armatur", "metal konstruksiya", "qaynaq", "boya",
-    "izolyasiya", "asfalt", "quraşdır", "söküntü", "layihələndir",
-    # Təchizat, avadanlıq və mühəndislik
-    "təchizat", "avadanlıq", "material", "ehtiyat hissə", "boru",
-    "nasos", "klapan", "generator", "kabel", "elektrik",
-    "işıqlandır", "kondisioner", "ventilyasiya", "mebel",
-    "dəftərxana", "təsərrüfat", "kompüter", "server", "printer",
-    # Neft-qaz və sənaye
-    "neft", "qaz təchizat", "qaz kəmər", "qaz xətt", "qaz tikinti",
-    "təbii qaz", "qazanxana", "kəmər", "buruq", "socar",
-    # Rus və ingilis dillərində elanlar
-    "ремонт", "строител", "снабжени", "оборудован", "трубопровод", "нефт",
-    "construction", "repair", "supply", "procurement", "equipment",
-    "pipeline", "drilling", "offshore", "maintenance",
+    "təmir", "tikinti", "inşaat", "inert", "çınqıl", "qum", "beton", "asfalt",
+    "layihə", "smeta", "bərpa", "abadlaşdırma", "fasad", "dam", "qazıntı",
+    "kanal", "suvarma", "boru", "boya", "metal", "generator", "avadanlıq",
+    "quraşdırıl", "təchizat", "dizayn", "mebel", "alət", "tikinti mal",
+    "construction", "repair", "renovation", "design", "irrigation", "canal",
+    "civil", "roof", "wall", "floor", "insulation", "framework", "equipment",
+    "material", "building", "ремонт", "утеплени", "кондиционер",
 ]
 
-# Qısa sözlər ayrı söz kimi yoxlanır (yanlış uyğunluq verməsin deyə)
-EXACT_PATTERN = re.compile(r"\b(?:oil|gas|qaz|hvac|epc|mep|bp)\b")
-
-# Xəbər/nəticə/reklam elanlarını çıxarmaq üçün
-EXCLUDE_WORDS = [
-    "qalib", "nəticə", "ləğv", "ödədi", "xərclədi",
-    "müqavilə imzaladı", "qarantiya",
-]
-
-MAX_SEND_PER_RUN = 10
-SENT_FILE = Path("sent.json")
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; TenderNotifier/1.0)"}
-
-AZ_MAP = str.maketrans({
-    "İ": "i", "I": "ı", "Ə": "ə", "Ğ": "ğ",
-    "Ö": "ö", "Ş": "ş", "Ü": "ü", "Ç": "ç",
-})
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "az,en-US;q=0.9,en;q=0.8",
+}
 
 
-def norm_pair(text: str) -> tuple[str, str]:
-    raw = text or ""
-    az = raw.translate(AZ_MAP).lower()
-    std = raw.lower().replace("i\u0307", "i")
-    return az, std
+def fetch_html(url: str) -> BeautifulSoup:
+    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+    resp.raise_for_status()
+    resp.encoding = resp.apparent_encoding or "utf-8"
+    return BeautifulSoup(resp.text, "html.parser")
 
 
-def load_sent() -> list:
-    if not SENT_FILE.exists():
-        return []
-    try:
-        data = json.loads(SENT_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+def clean(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
 
 
-def save_sent(ids: list) -> None:
-    SENT_FILE.write_text(
-        json.dumps(ids[-3000:], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+def make_id(prefix: str, value: str) -> str:
+    return f"{prefix}:{hashlib.md5(value.encode('utf-8')).hexdigest()[:14]}"
 
 
-def send_telegram(message_html: str) -> bool:
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": message_html,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    resp = requests.post(url, json=payload, timeout=20)
-    if not resp.ok:
-        print(f"Telegram xətası: {resp.status_code} {resp.text}")
-        return False
-    return True
-
-
-def is_relevant(text: str, allow_exclude: bool = False) -> bool:
-    t_az, t_std = norm_pair(text)
-    if allow_exclude and any(w in t_az or w in t_std for w in EXCLUDE_WORDS):
-        return False
-    if EXACT_PATTERN.search(t_az) or EXACT_PATTERN.search(t_std):
+def matches_keywords(text: str) -> bool:
+    if not FILTER_BY_KEYWORDS:
         return True
-    return any(k in t_az or k in t_std for k in KEYWORDS)
+    low = text.lower()
+    return any(kw in low for kw in KEYWORDS)
 
 
-def fetch_etender() -> list:
-    url = (
-        "https://etender.gov.az/api/events"
-        "?EventType=2&PageSize=50&PageNumber=1&EventStatus=1"
-        "&Keyword=&buyerOrganizationName=&PrivateRfxId="
-        "&publishDateFrom=&publishDateTo="
-    )
-    items = []
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=25)
-        r.raise_for_status()
-        data = r.json()
-        for row in data.get("items", []):
-            event_id = row.get("eventId")
-            title = (row.get("eventName") or "").strip()
-            org = (row.get("buyerOrganizationName") or "").strip()
-            end_date = (row.get("endDate") or "")[:16].replace("T", " ")
-            if not event_id or not title:
-                continue
-            items.append({
-                "id": f"etender:{event_id}",
-                "source": "etender.gov.az",
-                "title": title,
-                "org": org,
-                "deadline": end_date,
-                "link": f"https://etender.gov.az/main/competition/detail/{event_id}",
-                "check_exclude": False,
-            })
-        print(f"etender.gov.az: {len(items)} elan oxundu")
-    except Exception as e:
-        print(f"etender.gov.az xətası: {e}")
-    return items
-
-
-def fetch_fed() -> list:
+def scrape_fed() -> list[dict]:
+    # Özündə artıq stabil işləyən scrape_fed varsa, onu saxla.
     base = "https://fed.az/az/tenderler"
-    items = []
-    seen = set()
-    try:
-        r = requests.get(base, headers=HEADERS, timeout=25)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        for a in soup.find_all("a", href=True):
-            href = urljoin(base, a["href"])
-            title = " ".join(a.get_text(" ", strip=True).split())
-            if not re.search(r"/az/tenderler/[^/]+-\d+/?$", href):
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    for a in soup.find_all("a", href=True):
+        url = urljoin(base, a["href"].split("#")[0].split("?")[0])
+        if (
+            "/az/tenderler/" in url
+            and url.rstrip("/") != base.rstrip("/")
+            and "/page" not in url.lower()
+        ):
+            title = clean(a.get_text(" ", strip=True))
+            if len(title) < 15 or url in seen_urls:
                 continue
-            if len(title) < 15 or href in seen:
-                continue
-            seen.add(href)
-            items.append({
-                "id": f"fed:{href}",
-                "source": "fed.az",
-                "title": title,
-                "org": "",
-                "deadline": "",
-                "link": href,
-                "check_exclude": True,
-            })
-        print(f"fed.az: {len(items)} elan oxundu")
-    except Exception as e:
-        print(f"fed.az xətası: {e}")
+            seen_urls.add(url)
+            items.append({"id": make_id("fed", url), "source": "FED.az", "title": title[:220], "url": url})
     return items
 
 
-def fetch_bbn() -> list:
-    base = "https://bbn.az/category/dig%C9%99r/tender/"
-    items = []
-    seen = set()
-    try:
-        r = requests.get(base, headers=HEADERS, timeout=25)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        for h in soup.select("h2 a, h3 a"):
-            href = urljoin(base, h.get("href", ""))
-            title = " ".join(h.get_text(" ", strip=True).split())
-            if not href.startswith("https://bbn.az/") or len(title) < 15 or href in seen:
+def scrape_azerweb() -> list[dict]:
+    base = "https://azerweb.az/tenderler"
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if re.search(r"/announcements/\d+/?$", href):
+            url = urljoin(base, href)
+            title = clean(a.get_text(" ", strip=True))
+            if len(title) < 12 or url in seen_urls:
                 continue
-            t_az, t_std = norm_pair(title)
-            if "tender" not in t_az and "tender" not in t_std:
+            parent_text = clean(a.parent.get_text(" ", strip=True)) if a.parent else ""
+            if "bitib" in parent_text.lower() and "son tarix" not in parent_text.lower():
                 continue
-            seen.add(href)
-            items.append({
-                "id": f"bbn:{href}",
-                "source": "bbn.az",
-                "title": title,
-                "org": "",
-                "deadline": "",
-                "link": href,
-                "check_exclude": True,
-            })
-        print(f"bbn.az: {len(items)} elan oxundu")
-    except Exception as e:
-        print(f"bbn.az xətası: {e}")
+            seen_urls.add(url)
+            items.append({"id": make_id("azerweb", url), "source": "AZERWEB.az", "title": title[:220], "url": url})
     return items
+
+
+def scrape_asco() -> list[dict]:
+    base = "https://asco.az/az/pages/9/62"
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if re.search(r"/pages/9/62/news/\d+", href):
+            url = urljoin(base, href.split("?")[0])
+            container = a.find_parent(["li", "div", "article", "tr"])
+            title = clean(a.get_text(" ", strip=True))
+            if (len(title) < 15 or title.lower().startswith("ətraflı")) and container:
+                title = clean(container.get_text(" ", strip=True).replace("Ətraflı oxu...", ""))
+            if len(title) < 15 or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            items.append({"id": make_id("asco", url), "source": "ASCO", "title": title[:220], "url": url})
+    return items
+
+
+def scrape_vtb() -> list[dict]:
+    base = "https://vtb.az/about-bank/information-centre/elanlar/"
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    skip_words = ("ümumi yığınca", "anipay", "məzuniyyət")
+    keep_words = ("tender", "satınalma", "təmir", "tikinti", "dizayn", "mebel", "brendinq", "lisenziya", "avadanlıq")
+    for a in soup.find_all("a", href=True):
+        url = urljoin(base, a["href"].split("#")[0].split("?")[0])
+        if "/information-centre/elanlar/" in url and url.rstrip("/") != base.rstrip("/"):
+            title = clean(a.get_text(" ", strip=True))
+            low = title.lower()
+            if len(title) < 15 or url in seen_urls:
+                continue
+            if any(w in low for w in skip_words) and "tender" not in low:
+                continue
+            if not any(w in low for w in keep_words):
+                continue
+            seen_urls.add(url)
+            items.append({"id": make_id("vtb", url), "source": "Bank VTB", "title": title[:220], "url": url})
+    return items
+
+
+def scrape_abb() -> list[dict]:
+    base = "https://abb-bank.az/haqqimizda/satinalmalar/musabiqelerin-elani"
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    for a in soup.find_all("a", href=True):
+        url = urljoin(base, a["href"].split("#")[0].split("?")[0])
+        if "/satinalmalar/musabiqelerin-elani/" in url and url.rstrip("/") != base.rstrip("/"):
+            title = clean(a.get_text(" ", strip=True))
+            if len(title) < 12 or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            items.append({"id": make_id("abb", url), "source": "ABB", "title": title[:220], "url": url})
+    return items
+
+
+def scrape_azergold() -> list[dict]:
+    base = "https://satinalmalar.azergold.az/"
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "/procurements/details/" in href:
+            url = urljoin(base, href.split("#")[0].split("?")[0])
+            title = clean(a.get_text(" ", strip=True))
+            if len(title) < 12 or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            items.append({"id": make_id("azergold", url), "source": "AzerGold", "title": title[:220], "url": url})
+    return items
+
+
+def scrape_tourism() -> list[dict]:
+    base = "https://tourism.gov.az/page/tenders"
+    soup = fetch_html(base)
+    items, seen_keys = [], set()
+    for tr in soup.select("table tr"):
+        cols = [clean(td.get_text(" ", strip=True)) for td in tr.find_all(["td", "th"])]
+        if len(cols) < 3 or cols[0].lower().startswith("tenderin adı"):
+            continue
+        title, start_date, end_date = cols[0], cols[1], cols[2]
+        if len(title) < 12:
+            continue
+        key = make_id("dta", f"{title}|{start_date}")
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        a = tr.find("a", href=True)
+        url = urljoin(base, a["href"]) if a else base
+        items.append({
+            "id": key,
+            "source": "DTA (Turizm)",
+            "title": f"{title[:190]} (Bitmə: {end_date})",
+            "url": url,
+        })
+    return items
+
+
+def scrape_isdb() -> list[dict]:
+    base = "https://www.isdb.org/project-procurement/taxonomy/term/5"
+    soup = fetch_html(base)
+    items, seen_urls = [], set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "/project-procurement/tenders/" in href:
+            url = urljoin(base, href.split("#")[0].split("?")[0])
+            row = a.find_parent(["tr", "div", "article", "li"])
+            row_text = clean(row.get_text(" ", strip=True)).lower() if row else ""
+            if "closed" in row_text and "active" not in row_text:
+                continue
+            title = clean(a.get_text(" ", strip=True))
+            if len(title) < 12 or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            items.append({"id": make_id("isdb", url), "source": "IsDB", "title": title[:220], "url": url})
+    return items
+
+
+SCRAPERS = [
+    ("FED.az", scrape_fed),
+    ("AZERWEB.az", scrape_azerweb),
+    ("ASCO", scrape_asco),
+    ("Bank VTB", scrape_vtb),
+    ("ABB", scrape_abb),
+    ("AzerGold", scrape_azergold),
+    ("DTA (Turizm)", scrape_tourism),
+    ("IsDB", scrape_isdb),
+]
+
+
+def load_seen() -> set[str]:
+    if not os.path.exists(SEEN_FILE):
+        return set()
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f))
+    except (json.JSONDecodeError, OSError):
+        return set()
+
+
+def save_seen(seen: set[str]) -> None:
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(seen), f, ensure_ascii=False, indent=2)
+
+
+def send_telegram(item: dict) -> None:
+    text = (
+        f"📢 <b>Yeni tender | {html.escape(item['source'])}</b>\n\n"
+        f"{html.escape(item['title'])}\n\n"
+        f"🔗 {html.escape(item['url'])}"
+    )
+    resp = requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={
+            "chat_id": CHAT_ID,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+        timeout=TIMEOUT,
+    )
+    resp.raise_for_status()
 
 
 def main() -> None:
-    if not BOT_TOKEN or not CHAT_ID:
-        raise SystemExit("BOT_TOKEN və ya CHAT_ID tapılmadı (GitHub Secrets yoxlayın).")
+    seen = load_seen()
+    total_sent = 0
 
-    sent_list = load_sent()
-    sent_set = set(sent_list)
-
-    all_items = fetch_etender() + fetch_fed() + fetch_bbn()
-    matched_new = []
-
-    for item in all_items:
-        if item["id"] in sent_set:
+    for name, fn in SCRAPERS:
+        try:
+            items = fn()
+            print(f"[{name}] {len(items)} elan oxundu")
+        except Exception as exc:
+            print(f"[{name}] XƏTA: {exc}")
             continue
-        combined = f"{item['title']} {item['org']}"
-        if is_relevant(combined, allow_exclude=item["check_exclude"]):
-            matched_new.append(item)
-        else:
-            sent_list.append(item["id"])
-            sent_set.add(item["id"])
 
-    sent_count = 0
-    for item in matched_new:
-        if sent_count >= MAX_SEND_PER_RUN:
-            break
-        lines = [
-            f"🔔 <b>Yeni tender ({html.escape(item['source'])})</b>",
-            f"<b>Elan:</b> {html.escape(item['title'])}",
-        ]
-        if item["org"]:
-            lines.append(f"<b>Qurum:</b> {html.escape(item['org'])}")
-        if item["deadline"]:
-            lines.append(f"<b>Son tarix:</b> {html.escape(item['deadline'])}")
-        lines.append(f'<a href="{html.escape(item["link"])}">Elana keçid</a>')
+        new_items = [it for it in items if it["id"] not in seen]
+        matched = [it for it in new_items if matches_keywords(it["title"])]
 
-        if send_telegram("\n".join(lines)):
-            sent_list.append(item["id"])
-            sent_set.add(item["id"])
-            sent_count += 1
-            time.sleep(0.5)
+        for it in matched[:MAX_SEND_PER_SITE]:
+            try:
+                send_telegram(it)
+                total_sent += 1
+                time.sleep(1)
+            except Exception as exc:
+                print(f"[{name}] Telegram göndərmə xətası: {exc}")
 
-    save_sent(sent_list)
-    print(f"Göndərilən yeni bildiriş sayı: {sent_count}")
+        for it in new_items:
+            seen.add(it["id"])
+
+    save_seen(seen)
+    print(f"Tamamlandı. Göndərilən yeni bildiriş: {total_sent}")
 
 
 if __name__ == "__main__":
