@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-SEEN_FILE = "seen.json"
+SEEN_FILE = "sent.json"
 TIMEOUT = 20
 MAX_SEND_PER_SITE = 5  # İlk işəsalmada köhnə elanlarla Telegram-ı doldurmamaq üçün
 
