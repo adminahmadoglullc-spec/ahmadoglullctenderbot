@@ -2,8 +2,8 @@ name: Tender Bot
 
 on:
   schedule:
-    # Hər saatın 15-ci dəqiqəsində işə düşür (UTC vaxtı ilə)
-    - cron: "15 * * * *"
+    # Hər saatın tamamında işə düşür (UTC vaxtı ilə hər saatdan bir)
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -34,9 +34,10 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
         run: python bot.py
 
-      - name: sent.json faylını yenilə
+      - name: sent.json və last_update_id.txt fayllarını yenilə
         run: |
           git config user.name "tender-bot"
           git config user.email "tender-bot@users.noreply.github.com"
-          git add sent.json
-          git diff --cached --quiet || (git commit -m "Update sent.json" && git push)
+          touch sent.json last_update_id.txt
+          git add sent.json last_update_id.txt
+          git diff --cached --quiet || (git commit -m "Update sent.json and last_update_id.txt" && git push)
