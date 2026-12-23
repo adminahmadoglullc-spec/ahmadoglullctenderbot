@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 
-# tender.yml faylı bu faylı yadda saxlayır — adını dəyişməyin!
+# tender.yml faylı bu faylları yadda saxlayır — adlarını dəyişməyin!
 SEEN_FILE = "sent.json"
 LAST_UPDATE_FILE = "last_update_id.txt"
 
@@ -23,7 +23,7 @@ LAST_UPDATE_FILE = "last_update_id.txt"
 BAKU_TZ = timezone(timedelta(hours=4))
 NOW_BAKU = datetime.now(BAKU_TZ)
 
-# Avtomatik yoxlama aralığı (3600 saniyə = 1 saat)
+# Avtomatik yoxlama aralığı (--daemon rejimində: 3600 saniyə = 1 saat)
 AUTO_INTERVAL_SECONDS = 3600
 
 # True olarsa, yalnız son tarixi (deadline) tapılan və vaxtı keçməyən tenderlər göndərilir.
